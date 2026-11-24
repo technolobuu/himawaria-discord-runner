@@ -5,34 +5,35 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
 # 本ファイルは Himawaria (https://github.com/ruesei-koseki/Himawaria)
-# の disc.py を改変し、bot.py(しりとりbot)と統合したものです。
+# の disc.py を改変し、bot.py（しりとりbot）と統合したものです。
 # Himawaria由来の部分は Mozilla Public License 2.0 の条件に従い提供されます。
-# 他人に配布するときは、Himawariaの LICENSE(MPL 2.0全文)を同梱してください。
+# 他人に配布するときは、Himawariaの LICENSE（MPL 2.0全文）を同梱してください。
 
 """
-bot.py（しりとりbot）と Himawaria を「同じ1つのDiscord bot」で動かすランナー。
+bot.py（しりとりbot）と Himawaria を、
+同じDiscordクライアントで動かす統合ランナー。
 
-DiscordのGatewayは、同じトークンで複数のプロセスを同時起動すると
-接続を取り合って互いに切断してしまうため、bot.py と Himawaria の disc.py を
-別々に同時起動することはできない。
-そのため、このファイルでは bot.py の client オブジェクトをそのまま使い、
-その client に両方の処理を登録して1つのbotとして動かす。
-
-使い方（/discord_bot で）:
+使い方:
     ./venv/bin/python disc_combined.py
 
 前提ディレクトリ構成:
     /discord_bot/
-    ├── bot.py              （しりとりbot）
-    ├── disc_combined.py    （このファイル）
-    ├── .env                （DISCORD_TOKEN / SHIRITORI_CHANNEL_IDS（しりとり・2つ可）/
-    │                        HIMAWARIA_CHANNEL_ID（Himawaria専用・1つ））
-    └── Himawaria/          （git clone したもの）
+    ├── bot.py
+    ├── disc_combined.py
+    ├── .env
+    └── Himawaria/
         ├── himawaria.py
-        └── mybot/          （sample をコピーしたもの）
+        └── mybot/
             ├── settings.json
             ├── chara_style.txt
             └── memory.json
+
+.env:
+    DISCORD_TOKEN=DiscordのBotトークン
+    SHIRITORI_CHANNEL_IDS=しりとりチャンネルID,しりとりチャンネルID
+    HIMAWARIA_CHANNEL_ID=Himawaria専用チャンネルID
+
+Himawaria/mybot/settings.json の discToken は使用しません。
 """
 
 import asyncio
@@ -44,45 +45,95 @@ import re
 import sys
 import time
 
-from discord.ext import tasks
 import discord
+from discord.ext import tasks
+
 
 logger = logging.getLogger(__name__)
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# Himawaria/himawaria.py を import できるようにする
+# =========================================================
+# メンションのサニタイズ
+# =========================================================
+
+ZWSP = "\u200b"  # ゼロ幅スペース
+
+USER_ROLE_MENTION_PATTERN = re.compile(r"<@(!|&)?(\d+)>")
+EVERYONE_HERE_PATTERN = re.compile(r"@(everyone|here)", re.IGNORECASE)
+
+# 送信時に使う「誰にもメンションしない」設定
+NO_MENTIONS = discord.AllowedMentions.none()
+
+
+def sanitize_mentions(text, guild=None):
+    """
+    メンションが発動しないように文字列を無害化する。
+      <@123> / <@!123> → @\u200b表示名
+      <@&123>          → @\u200bロール名
+      @everyone/@here  → @\u200beveryone / @\u200bhere
+    """
+    if not text:
+        return text
+
+    def replace(match):
+        kind = match.group(1)
+        target_id = int(match.group(2))
+
+        if kind == "&":
+            role = guild.get_role(target_id) if guild else None
+            name = role.name if role else "不明なロール"
+        else:
+            user = guild.get_member(target_id) if guild else None
+            if user is None:
+                user = client.get_user(target_id)
+            name = user.display_name if user else "不明なユーザー"
+
+        return "@" + ZWSP + name
+
+    text = USER_ROLE_MENTION_PATTERN.sub(replace, text)
+
+    # 表示名やロール名に含まれていた分も含めて無害化する
+    text = EVERYONE_HERE_PATTERN.sub("@" + ZWSP + r"\1", text)
+
+    # 置換で拾えなかった <@ を壊しておく（念のため）
+    text = text.replace("<@", "<@" + ZWSP)
+
+    return text
+
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 HIMAWARIA_DIR = os.path.join(BASE_DIR, "Himawaria")
+MYBOT_DIR = os.path.join(HIMAWARIA_DIR, "mybot")
+
 if HIMAWARIA_DIR not in sys.path:
     sys.path.insert(0, HIMAWARIA_DIR)
 
-MYBOT_DIR = os.path.join(HIMAWARIA_DIR, "mybot")
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
 
-# bot.py（しりとりbot）を読み込む。
-# bot.py は「直接実行でない場合」は client.run() しないので、
-# ここで読み込んでもbotは起動しない。
-sys.path.insert(0, BASE_DIR)
+# bot.py の import 時に .env も読み込まれる。
+# bot.py は直接実行時以外には client.run() しない。
 import bot as shiritori  # noqa: E402
-
 import himawaria  # noqa: E402
 
 
 # =========================================================
-# Himawaria を働かせるチャンネルを1つに限定する
+# 環境変数
 # =========================================================
-# .env の HIMAWARIA_CHANNEL_ID に書いた1つのチャンネルでのみ反応する。
-# （bot.py の SHIRITORI_CHANNEL_IDS とは別の設定）
 
-HIMAWARIA_CHANNEL_ID_RAW = os.getenv("HIMAWARIA_CHANNEL_ID", "")
+HIMAWARIA_CHANNEL_ID_RAW = os.getenv(
+    "HIMAWARIA_CHANNEL_ID",
+    "",
+).strip()
 
-if not HIMAWARIA_CHANNEL_ID_RAW.strip():
+if not HIMAWARIA_CHANNEL_ID_RAW:
     raise RuntimeError(
         ".envにHIMAWARIA_CHANNEL_IDを設定してください。\n"
         "（Himawariaを働かせるチャンネルIDを1つ指定します）"
     )
 
 try:
-    HIMAWARIA_CHANNEL_ID = int(HIMAWARIA_CHANNEL_ID_RAW.strip())
+    HIMAWARIA_CHANNEL_ID = int(HIMAWARIA_CHANNEL_ID_RAW)
 except ValueError as error:
     raise RuntimeError(
         f"不正なチャンネルIDです: {HIMAWARIA_CHANNEL_ID_RAW}"
@@ -90,37 +141,48 @@ except ValueError as error:
 
 
 # =========================================================
-# Himawaria の初期化（disc.py と同じ）
+# Himawaria の初期化
 # =========================================================
 
-himawaria_instance = None
 himawaria_instance = himawaria.Himawaria(MYBOT_DIR)
-himawaria.setup_logging()
 
 time.sleep(1)
 
+# bot.py と同じトークン・クライアントを使用する。
+TOKEN = shiritori.TOKEN
+client = shiritori.client
 
-# グローバル変数の初期化（disc.py からそのまま引用）
-people = [[himawaria_instance.get_settings()["myname"], 0]]
+
+# =========================================================
+# グローバル変数
+# =========================================================
+
+people = [
+    [himawaria_instance.get_settings()["myname"], 0]
+]
+
 channel = None
 lastMessage = None
 lastUsername = "誰か"
 messages = []
+
 pin = False
 yukou = False
 ii = 0
 i = 0
 is_active_learning = True
 kaisu = 0
+
 dt = datetime.datetime.now()
 hold_message = [None, None]
 
+mode = himawaria_instance.get_settings()["defaultMode"]
 
-helpMessage = f"""==Himawaria ヘルプ==
+
+helpMessage = """==Himawaria ヘルプ==
 このbotはユーザーのメッセージに自分の意思で返信するAIです。
 話している人数に応じて返信頻度を下げます。
-botの名前を呼ぶとそのチャンネルに来てくれます。
-メンションでは呼べません。
+この統合版では、設定された専用チャンネルでのみ動作します。
 
 =学習方法=
 チャットのメッセージからも学習しますが、コマンドでの学習のほうが便利です。
@@ -130,314 +192,593 @@ botの名前を呼ぶとそのチャンネルに来てくれます。
 「!bad」とメッセージを送ると、「このメッセージは悪い」と教えることができます。
 「!good」とメッセージを送ると、「このメッセージは良い」と教えることができます。
 
-=配慮コマンドについて=
-botに「通常モード」というと「通常モード」になり、メッセージにbotの名前が含まれてなくても人数に応じて頻度を変えて返信します。また、沈黙が続いたときにメッセージを送信します。
-botに「寡黙モード」というと「寡黙モード」になり、沈黙が続いたときにメッセージを送信しなくなります。
-botに「沈黙モード」というと「沈黙モード」になり、呼ばれたときにしかメッセージを送信しなくなります。
-botに「ピン」というと、チャンネルを動かなくなります。
-botに「アンピン」というと、チャンネルを動けるようになります。
-これらのコマンドのタイミングも学習します。"""
+=モード変更=
+botの名前と一緒に、以下のように話しかけてください。
+・通常モード
+・寡黙モード
+・沈黙モード
+・饒舌モード
 
+=保存=
+botの名前と一緒に「セーブして」と話しかけてください。
 
-# トークンは .env の DISCORD_TOKEN を共通で使う
-# （Himawaria/mybot/settings.json の discToken は結合版では使われない）
-TOKEN = shiritori.TOKEN
+※この統合版ではチャンネル移動は無効です。
+"""
 
-# bot.py と同じクライアント＝同じbotとして動く
-client = shiritori.client
-
-mode = himawaria_instance.get_settings()["defaultMode"]
 
 print("mode: {}".format(mode))
-print("sentences: {}".format(len(himawaria_instance.get_memory()["sentence"])))
+print(
+    "sentences: {}".format(
+        len(himawaria_instance.get_memory()["sentence"])
+    )
+)
 
 
 def setMode(x):
     global mode
+
     mode = x
     print("mode: {}".format(mode))
 
 
-kaisu = 0
-
+# =========================================================
+# Himawaria の発言処理
+# =========================================================
 
 async def speak(result):
-    global channel, people, mode, pin, lastMessage, messages, kaisu, dt, is_active_learning, i, yukou, hold_message
-    try:
-        print("{}: {}".format(himawaria_instance.get_settings()["myname"], result))
-        pattern = re.compile(r"^!command")
-        print("users: {}".format(people))
-        results = result.split("\n")
+    global channel, pin, yukou, hold_message
 
-        Message = ""
-        for result in results:
-            if bool(pattern.search(result)):
-                if is_active_learning:
-                    himawaria_instance.record()
-                nxt = himawaria_instance.next_speak()
-                com = result.split(" ")
-                if com[1] == "discMove":
-                    # 【1チャンネル限定】HIMAWARIA_CHANNEL_ID に固定するため、
-                    # チャンネル移動は常に無効化する
-                    print("チャンネル移動は無効化されています（HIMAWARIA_CHANNEL_ID に固定）")
-                    himawaria_instance.receive("エラー: チャンネルの移動は無効化されています。", "!system", is_active_learning=False, reply=False)
-                    messages.append(["エラー: チャンネルの移動は無効化されています。", "!system"])
-                elif com[1] == "ignore":
-                    pass
-                elif com[1] == "setMode":
-                    setMode(int(com[2]))
-                elif com[1] == "saveMyData":
-                    himawaria_instance.save_data()
-                elif com[1] == "pin":
-                    pin = True
-                elif com[1] == "unpin":
-                    pin = False
-                elif com[1] == "saveMyData":
-                    himawaria_instance.save_data()
-            else:
-                Message += result + "\n"
-        Message = Message[:-1]
-        if Message != "":
-            if channel is None:
-                logger.error(
-                    "送信先チャンネルが未初期化です（HIMAWARIA_CHANNEL_ID=%s）。"
-                    "チャンネルIDとボットの閲覧権限を確認してください。",
-                    HIMAWARIA_CHANNEL_ID,
+    try:
+        print(
+            "{}: {}".format(
+                himawaria_instance.get_settings()["myname"],
+                result,
+            )
+        )
+        print("users: {}".format(people))
+
+        pattern = re.compile(r"^!command")
+        results = result.split("\n")
+        output_lines = []
+
+        for line in results:
+            if not pattern.search(line):
+                output_lines.append(line)
+                continue
+
+            if is_active_learning:
+                himawaria_instance.record()
+
+            # 新しい改造元のメソッド名に対応。
+            himawaria_instance.nextSpeak()
+
+            com = line.split()
+
+            if len(com) < 2:
+                logger.warning(
+                    "不正なHimawariaコマンドを無視しました: %r",
+                    line,
                 )
+                continue
+
+            command = com[1]
+
+            if command == "discMove":
+                # 専用チャンネル固定のため移動は無効。
+                print(
+                    "チャンネル移動は無効化されています"
+                    "（HIMAWARIA_CHANNEL_ID に固定）"
+                )
+
+                error_message = (
+                    "エラー: チャンネルの移動は無効化されています。"
+                )
+
+                himawaria_instance.receive(
+                    error_message,
+                    "!system",
+                    is_active_learning=False,
+                    reply=False,
+                )
+                messages.append([error_message, "!system"])
+
+            elif command == "ignore":
+                pass
+
+            elif command == "setMode":
+                if len(com) < 3:
+                    logger.warning(
+                        "モード指定のないコマンドを無視しました: %r",
+                        line,
+                    )
+                    continue
+
+                try:
+                    new_mode = int(com[2])
+                except ValueError:
+                    logger.warning(
+                        "不正なモードを無視しました: %r",
+                        line,
+                    )
+                    continue
+
+                if new_mode not in (0, 1, 2, 3):
+                    logger.warning(
+                        "範囲外のモードを無視しました: %r",
+                        line,
+                    )
+                    continue
+
+                setMode(new_mode)
+
+            elif command == "saveMyData":
+                himawaria_instance.saveData()
+
+            elif command == "pin":
+                pin = True
+
+            elif command == "unpin":
+                pin = False
+
+        output_message = "\n".join(output_lines)
+
+        if not output_message:
+            return
+
+        if channel is None:
+            logger.error(
+                "送信先チャンネルが未初期化です"
+                "（HIMAWARIA_CHANNEL_ID=%s）。"
+                "チャンネルIDとBotの閲覧権限を確認してください。",
+                HIMAWARIA_CHANNEL_ID,
+            )
+            return
+
+        async with channel.typing():
+            yukou = True
+
+            # mode=0 の場合でもゼロ除算しないようにする。
+            delay_mode = max(mode, 1)
+            delay = max(
+                1,
+                min(5, len(output_message) / 6 / delay_mode),
+            )
+
+            await asyncio.sleep(delay)
+
+            # 待機中に新しい投稿を受けた場合は送信しない。
+            if not yukou:
                 return
-            async with channel.typing():
-                yukou = True
-                if len(Message) / 6 / mode >= 1:
-                    if len(Message) / 6 / mode >= 5:
-                        await asyncio.sleep(5)
-                    else:
-                        await asyncio.sleep(len(Message) / 6 / mode)
-                else:
-                    await asyncio.sleep(1)
-                if yukou:
-                    await channel.send(Message)
-                    if is_active_learning:
-                        himawaria_instance.record()
-                    else:
-                        hold_message = [Message, "!"]
-                    nxt = himawaria_instance.next_speak()
-                    if nxt:
-                        print("続きを返信します")
-                        await speak(nxt)
+
+            safe_message = sanitize_mentions(
+                output_message,
+                getattr(channel, "guild", None),
+            )
+
+            await channel.send(
+                safe_message,
+                allowed_mentions=NO_MENTIONS,
+            )
+
+            if is_active_learning:
+                himawaria_instance.record()
+            else:
+                hold_message = [output_message, "!"]
+
+            nxt = himawaria_instance.nextSpeak()
+
+            if nxt:
+                print("続きを返信します")
+                await speak(nxt)
 
     except discord.Forbidden:
         logger.exception(
-            "Discordへの送信が拒否されました（チャンネルID=%s）。"
-            "ボットのチャンネル閲覧・メッセージ送信権限を確認してください。",
+            "Discordへの送信が拒否されました"
+            "（チャンネルID=%s）。"
+            "Botのチャンネル閲覧・メッセージ送信権限を"
+            "確認してください。",
             getattr(channel, "id", HIMAWARIA_CHANNEL_ID),
         )
+
     except discord.HTTPException:
         logger.exception(
-            "Discordとの通信中にエラーが発生しました（チャンネルID=%s）。",
+            "Discordとの通信中にエラーが発生しました"
+            "（チャンネルID=%s）。",
             getattr(channel, "id", HIMAWARIA_CHANNEL_ID),
         )
+
     except Exception:
-        # プログラム上の不具合を権限エラーと誤表示せず、元の例外を記録する。
-        # 送信失敗を会話として学習させない。
-        logger.exception("Himawariaの発言処理中にエラーが発生しました。")
+        # 不具合を一律に権限エラーと表示したり、
+        # 送信失敗を会話として学習させたりしない。
+        logger.exception(
+            "Himawariaの発言処理中にエラーが発生しました。"
+        )
 
 
 # =========================================================
-# Himawaria 側の on_ready 本体
+# Himawaria 側の起動処理
 # =========================================================
 
 async def himawaria_on_ready():
-    # Himawaria側の起動処理（disc.py の on_ready と同じ）
-    global lastMessage, messages, channel
-    print('ログインしました')
+    global lastMessage, channel
 
-    # 【1チャンネル限定対応】起動直後に発言先チャンネルを把握しておく。
-    # これがないと、誰も投稿する前に「沈黙を検知」で自発発言しようとしたとき
-    # channel が None のままなので
-    # 「エラー: チャンネルがNoneか、このチャンネルに入る権限がありません」になる。
+    print("ログインしました")
+
+    # ユーザーの投稿を待たずに送信先を初期化する。
     ch = client.get_channel(HIMAWARIA_CHANNEL_ID)
+
     if ch is None:
         try:
-            ch = await client.fetch_channel(HIMAWARIA_CHANNEL_ID)
+            ch = await client.fetch_channel(
+                HIMAWARIA_CHANNEL_ID
+            )
         except discord.HTTPException:
+            logger.exception(
+                "Himawaria専用チャンネルを取得できませんでした"
+                "（チャンネルID=%s）。",
+                HIMAWARIA_CHANNEL_ID,
+            )
             ch = None
-    if ch is not None:
-        channel = ch
-        print(f"起動チャンネルを初期化: #{getattr(ch, 'name', HIMAWARIA_CHANNEL_ID)}")
-    else:
-        print(f"警告: チャンネルID {HIMAWARIA_CHANNEL_ID} が見つかりません。")
 
-    # 再接続で on_ready が複数回呼ばれても cron は1回だけ開始する
+    if isinstance(ch, (discord.TextChannel, discord.Thread)):
+        channel = ch
+        print(
+            f"起動チャンネルを初期化: "
+            f"#{getattr(ch, 'name', HIMAWARIA_CHANNEL_ID)}"
+        )
+    else:
+        channel = None
+        logger.error(
+            "Himawaria専用チャンネルが見つからないか、"
+            "対応していない種類です"
+            "（チャンネルID=%s）。",
+            HIMAWARIA_CHANNEL_ID,
+        )
+
+    # 再接続時の二重起動を防ぐ。
     if not cron.is_running():
         cron.start()
 
-    himawaria_instance.receive("通知: 貴方は目を覚ましました。", "!system", is_active_learning=False, reply=True)
-    lastMessage = ["通知: 貴方は目を覚ましました。", "!system"]
-    messages.append(["通知: 貴方は目を覚ましました。", "!system"])
-    dt_now = datetime.datetime.now()
-    himawaria_instance.receive(dt_now.strftime('%Y / %m / %d %H : %M : %S'), "!systemClock")
-    lastMessage = [dt_now.strftime('%Y / %m / %d %H : %M : %S'), "!systemClock"]
-    messages.append([dt_now.strftime('%Y / %m / %d %H : %M : %S'), "!systemClock"])
+    wake_message = "通知: 貴方は目を覚ましました。"
+
+    himawaria_instance.receive(
+        wake_message,
+        "!system",
+        is_active_learning=is_active_learning,
+        reply=True,
+    )
+
+    lastMessage = [wake_message, "!system"]
+    messages.append([wake_message, "!system"])
+
+    clock_message = datetime.datetime.now().strftime(
+        "%Y / %m / %d %H : %M : %S"
+    )
+
+    himawaria_instance.receive(
+        clock_message,
+        "!systemClock",
+    )
+
+    lastMessage = [clock_message, "!systemClock"]
+    messages.append([clock_message, "!systemClock"])
 
 
 # =========================================================
-# Himawaria 側の on_message 本体（disc.py からそのまま引用）
+# Himawaria 側のメッセージ受信処理
 # =========================================================
 
 async def himawaria_on_message(message):
-    global pin, channel, people, lastMessage, messages, helpMessage, lastUsername, ii, mode, i, is_active_learning, dt, yukou, hold_message
+    global pin, channel, people, lastMessage
+    global lastUsername, i, is_active_learning
+    global dt, yukou, hold_message
 
-    # 【1チャンネル限定】指定チャンネル以外の投稿は一切見ない・反応しない
+    # 指定チャンネル以外では反応・学習しない。
     if message.channel.id != HIMAWARIA_CHANNEL_ID:
         return
 
-    if bool(re.search("休んで(良い|いい)(わ|よ|わよ)|終了して|exit bot", message.content)) and "モジホコリ、" in message.content:
-        exit()
+    # 自分自身の投稿は処理しない。
+    if message.author == client.user:
         return
 
-    if message.channel == channel or bool(re.search(himawaria_instance.get_settings()["mynames"], message.content)) or isinstance(message.channel, discord.DMChannel):
-        username = message.author.display_name.split("#")[0]
-        if message.channel != channel:
-            try:
-                print("チャンネルを移動しました: {}".format(message.channel.name))
-                himawaria_instance.receive("!command discMove {} | チャンネル名: {}, カテゴリー: {}, トピック: {}".format(message.channel.id, message.channel.name, message.channel.category, message.channel.topic).replace("\n", " "), username, is_active_learning=False)
-            except:
-                print("チャンネルを移動しました: {}のDM".format(username))
-                himawaria_instance.receive("!command discMove {} | 誰のDMか: {}".format(message.channel.id, username).replace("\n", " "), username, is_active_learning=False)
-            channel = message.channel
-            people = [[himawaria_instance.get_settings()["myname"], 0]]
-        if message.author == client.user:
-            return
+    # Message自体は書き換えず、無害化した文字列を以降で使う。
+    text = sanitize_mentions(message.content or "", message.guild)
 
-        ff = False
-        parts = message.content.split("\n")
-        taisho = ""
-        if bool(re.search("(.*?)--", parts[0])):
-            taisho = parts[0].split("--")[0]
+    if (
+        re.search(
+            r"休んで(良い|いい)(わ|よ|わよ)|終了して|exit bot",
+            text,
+        )
+        and "モジホコリ、" in text
+    ):
+        # 統合Bot全体が終了する点は改造元と同じ。
+        await client.close()
+        return
+
+    settings = himawaria_instance.get_settings()
+    mynames = settings["mynames"]
+
+    if not (
+        message.channel == channel
+        or re.search(mynames, text)
+        or isinstance(message.channel, discord.DMChannel)
+    ):
+        return
+
+    username = message.author.display_name.split("#")[0]
+
+    if message.channel != channel:
+        # 専用チャンネルへの復帰・初期化。
+        # 他チャンネルは冒頭で除外される。
+        print(
+            "チャンネルを初期化しました: {}".format(
+                getattr(
+                    message.channel,
+                    "name",
+                    HIMAWARIA_CHANNEL_ID,
+                )
+            )
+        )
+
+        channel = message.channel
+        people = [[settings["myname"], 0]]
+
+    # -----------------------------------------------------
+    # 「入力===出力」などによる直接学習
+    # -----------------------------------------------------
+
+    ff = False
+    parts = text.split("\n")
+    taisho = ""
+
+    if re.search(r"(.*?)--", parts[0]):
+        taisho = parts[0].split("--")[0]
+        ff = True
+
+    for part in parts:
+        if re.search(r"(.*?)===(.*?)", part):
+            if taisho == "" or taisho in mynames:
+                learning_parts = part.split("===")
+                input_text = learning_parts[0]
+                output_text = learning_parts[1]
+
+                if input_text == "":
+                    if lastMessage is None:
+                        logger.warning(
+                            "直前のメッセージがないため、"
+                            "省略形式の直接学習をスキップしました。"
+                        )
+                        ff = True
+                        continue
+
+                    input_text = lastMessage[0]
+
+                himawaria_instance.learnSentence(
+                    input_text,
+                    "!input",
+                    directLearning=True,
+                )
+
+                himawaria_instance.learnSentence(
+                    output_text,
+                    "!output",
+                    directLearning=True,
+                )
+
             ff = True
-        for part in parts:
-            if bool(re.search("(.*?)===(.*?)", part)):
-                if taisho == "" or taisho in himawaria_instance.get_settings()["mynames"]:
-                    if part.split("===")[0] == "":
-                        himawaria_instance.learn_sentence(lastMessage[0], "!input", direct_learning=True)
-                        himawaria_instance.learn_sentence(part.split("===")[1], "!output", direct_learning=True)
-                    else:
-                        himawaria_instance.learn_sentence(part.split("===")[0], "!input", direct_learning=True)
-                        himawaria_instance.learn_sentence(part.split("===")[1], "!output", direct_learning=True)
-                ff = True
-        if bool(re.search("(.*?)\n==>\n(.*?)", message.content)):
-            if taisho == "" or taisho in himawaria_instance.get_settings()["mynames"]:
-                himawaria_instance.learn_sentence(message.content.split("\n==>\n")[0], "!input", direct_learning=True)
-                himawaria_instance.learn_sentence(message.content.split("\n==>\n")[1], "!output", direct_learning=True)
+
+    if re.search(r"(.*?)\n==>\n(.*?)", text):
+        if taisho == "" or taisho in mynames:
+            learning_parts = text.split("\n==>\n")
+
+            himawaria_instance.learnSentence(
+                learning_parts[0],
+                "!input",
+                directLearning=True,
+            )
+
+            himawaria_instance.learnSentence(
+                learning_parts[1],
+                "!output",
+                directLearning=True,
+            )
+
+        ff = True
+
+    if ff:
+        himawaria_instance.learnSentence(
+            "!good",
+            "!system",
+            directLearning=True,
+        )
+        return
+
+    # -----------------------------------------------------
+    # 「話者:- 内容」による直接学習
+    # -----------------------------------------------------
+
+    ff = False
+
+    for line in text.split("\n"):
+        if re.search(r"(.+):- (.+)", line):
+            learning_parts = line.split(":- ")
+
+            himawaria_instance.learnSentence(
+                learning_parts[1],
+                learning_parts[0],
+                directLearning=True,
+            )
+
             ff = True
-        if ff:
-            himawaria_instance.learn_sentence("!good", "!system", direct_learning=True)
-            return
 
-        ff = False
-        xx = message.content.split("\n")
-        for x in xx:
-            if bool(re.search("(.+):- (.+)", x)):
-                himawaria_instance.learn_sentence(x.split(":- ")[1], x.split(":- ")[0], direct_learning=True)
-                ff = True
-        if ff:
-            himawaria_instance.learn_sentence("!good", "!system", direct_learning=True)
-            return
+    if ff:
+        himawaria_instance.learnSentence(
+            "!good",
+            "!system",
+            directLearning=True,
+        )
+        return
 
-        pss = []
-        for ps in people:
-            pss.append(ps[0])
-        if username not in pss:
-            people.append([username, 0])
-        if message.content == "" and message.attachments == []:
-            return
-        if message.content == None:
-            return
-        additionals = ""
-        for attachment in message.attachments:
-            additionals += "\n" + attachment.url
-            print(attachment.url)
-        message.content += additionals
+    # -----------------------------------------------------
+    # 参加者・添付ファイル
+    # -----------------------------------------------------
 
-        if bool(re.search("沈黙モード|黙って|だまって", message.content)) and bool(re.search(himawaria_instance.get_settings()["mynames"]+"|モジホコリ、", message.content)):
-            himawaria_instance.receive("!command setMode 0", username, is_active_learning=False)
-            setMode(0)
-            return
-        if bool(re.search("寡黙モード|静かに|しずかに", message.content)) and bool(re.search(himawaria_instance.get_settings()["mynames"]+"|モジホコリ、", message.content)):
-            himawaria_instance.receive("!command setMode 1", username, is_active_learning=False)
-            setMode(1)
-            return
-        if bool(re.search("通常モード|喋って|話して|しゃべって|はなして", message.content)) and bool(re.search(himawaria_instance.get_settings()["mynames"]+"|モジホコリ、", message.content)):
-            himawaria_instance.receive("!command setMode 2", username, is_active_learning=False)
-            setMode(2)
-            return
-        if bool(re.search("饒舌モード", message.content)) and bool(re.search(himawaria_instance.get_settings()["mynames"]+"|モジホコリ、", message.content)):
-            himawaria_instance.receive("!command setMode 3", username, is_active_learning=False)
-            setMode(3)
-            return
-        if bool(re.search("ピン|じっとしてて", message.content)) and bool(re.search(himawaria_instance.get_settings()["mynames"]+"|モジホコリ、", message.content)):
-            pin = True
-            return
-        if bool(re.search("アンピン|動いていい", message.content)) and bool(re.search(himawaria_instance.get_settings()["mynames"]+"|モジホコリ、", message.content)):
-            pin = False
-            return
-        elif bool(re.search("ヘルプを表示|ヘルプ表示|show help", message.content)) and bool(re.search(himawaria_instance.get_settings()["mynames"]+"|モジホコリ、", message.content)):
-            await channel.send(helpMessage)
-            return
-        if bool(re.search("セーブして", message.content)) and bool(re.search(himawaria_instance.get_settings()["mynames"]+"|モジホコリ、", message.content)):
-            himawaria_instance.receive("!command saveMyData", username, is_active_learning=False)
-            print("セーブします")
-            himawaria_instance.save_data()
-            print("完了")
-            return
+    usernames = [person[0] for person in people]
 
-        if hold_message[0]:
-            himawaria_instance.receive("!command ignore", "!system", is_active_learning=False, reply=False)
-            himawaria_instance.receive(hold_message[0], hold_message[1], force=True)
-            hold_message = [None, None]
+    if username not in usernames:
+        people.append([username, 0])
 
-        print("受信: {}, from {}".format(message.content, username))
-        yukou = False
-        if len(people) <= 2 or isinstance(message.channel, discord.DMChannel):
-            himawaria_instance.receive(message.content, username, force=True)
-        else:
-            himawaria_instance.receive(message.content, username, force=True)
-        lastMessage = [message.content, username]
-        lastUsername = username
-        i = 0
-        is_active_learning = True
-        messages.append([message.content, username])
-        dt = datetime.datetime.now()
+    if text == "" and not message.attachments:
+        return
+
+    # サニタイズ済みの文字列を処理用に使う。
+    content = text
+
+    for attachment in message.attachments:
+        content += "\n" + attachment.url
+        print(attachment.url)
+
+    called = bool(
+        re.search(mynames + "|モジホコリ、", content)
+    )
+
+    # -----------------------------------------------------
+    # モード変更・コマンド
+    # -----------------------------------------------------
+
+    if re.search(r"沈黙モード|黙って|だまって", content) and called:
+        himawaria_instance.receive(
+            "!command setMode 0",
+            username,
+        )
+        setMode(0)
+        return
+
+    if re.search(r"寡黙モード|静かに|しずかに", content) and called:
+        himawaria_instance.receive(
+            "!command setMode 1",
+            username,
+        )
+        setMode(1)
+        return
+
+    if (
+        re.search(
+            r"通常モード|喋って|話して|しゃべって|はなして",
+            content,
+        )
+        and called
+    ):
+        himawaria_instance.receive(
+            "!command setMode 2",
+            username,
+        )
+        setMode(2)
+        return
+
+    if re.search(r"饒舌モード", content) and called:
+        himawaria_instance.receive(
+            "!command setMode 3",
+            username,
+        )
+        setMode(3)
+        return
+
+    # 「アンピン」に「ピン」が含まれるため、先に判定する。
+    if re.search(r"アンピン|動いていい", content) and called:
+        pin = False
+        return
+
+    if re.search(r"ピン|じっとしてて", content) and called:
+        pin = True
+        return
+
+    if (
+        re.search(
+            r"ヘルプを表示|ヘルプ表示|show help",
+            content,
+        )
+        and called
+    ):
+        await message.channel.send(
+            helpMessage,
+            allowed_mentions=NO_MENTIONS,
+        )
+        return
+
+    if re.search(r"セーブして", content) and called:
+        himawaria_instance.receive(
+            "!command saveMyData",
+            username,
+        )
+
+        print("セーブします")
+        himawaria_instance.saveData()
+        print("完了")
+        return
+
+    # -----------------------------------------------------
+    # 通常の受信処理
+    # -----------------------------------------------------
+
+    if hold_message[0]:
+        himawaria_instance.receive(
+            "!command ignore",
+            "!system",
+            is_active_learning=True,
+        )
+
+        himawaria_instance.receive(
+            hold_message[0],
+            hold_message[1],
+            force=True,
+        )
+
+        hold_message = [None, None]
+
+    print("受信: {}, from {}".format(content, username))
+
+    yukou = False
+
+    himawaria_instance.receive(
+        content,
+        username,
+        force=True,
+    )
+
+    lastMessage = [content, username]
+    lastUsername = username
+
+    i = 0
+    is_active_learning = True
+
+    messages.append([content, username])
+    dt = datetime.datetime.now()
 
 
 # =========================================================
-# 両方の処理を1つのbotにまとめて登録
+# 両方の処理を1つのBotにまとめて登録
 # =========================================================
-#
-# discord.py では同じ client に @client.event を重ねると上書きされるため、
-# 「両方を呼ぶ」合体版をここで登録する。
-# しりとり側の処理は bot.py 内の handle_message / handle_ready を呼ぶ。
 
 @client.event
 async def on_ready():
-    # 1) しりとりbot側の起動表示
     await shiritori.handle_ready()
-    # 2) Himawaria側の起動処理
     await himawaria_on_ready()
 
-    print(f"HimawariaはチャンネルID {HIMAWARIA_CHANNEL_ID} でのみ動作します。")
+    print(
+        f"HimawariaはチャンネルID "
+        f"{HIMAWARIA_CHANNEL_ID} でのみ動作します。"
+    )
 
 
 @client.event
 async def on_message(message):
-    # 1) しりとりbotの処理（対象チャンネル以外では何もしない）
     await shiritori.handle_message(message)
-    # 2) Himawariaの処理（呼ばれたチャンネル／常駐チャンネルでのみ反応）
     await himawaria_on_message(message)
 
 
 # =========================================================
-# 定期処理（disc.py からそのまま引用）
+# 定期処理
 # =========================================================
 
 done_zhihou = False
@@ -446,117 +787,189 @@ zhihou_span = 0
 
 @tasks.loop(seconds=4)
 async def cron():
-    global people, lastMessage, messages, mode, channel, i, is_active_learning, dt, done_zhihou, zhihou_span
+    global people, messages, i, is_active_learning, dt
+    global done_zhihou, zhihou_span
+
     try:
         dt_now = datetime.datetime.now()
 
+        # 時刻通知の判定は、今回提示された改造元と同じ。
         if not done_zhihou and zhihou_span <= 0:
-            pattern = re.compile(r"(0|3)0 : [0-9][0-9]$")
-            if bool(pattern.search(dt_now.strftime('%Y/%m/%d %H:%M:%S'))):
-                himawaria_instance.receive(dt_now.strftime('%Y/%m/%d %H:%M:%S'), "!systemClock")
+            pattern = re.compile(
+                r"(0|3)0 : [0-9][0-9]$"
+            )
+
+            if pattern.search(
+                dt_now.strftime("%Y/%m/%d %H:%M:%S")
+            ):
+                himawaria_instance.receive(
+                    dt_now.strftime("%Y/%m/%d %H:%M:%S"),
+                    "!systemClock",
+                )
+
             done_zhihou = True
             zhihou_span = 90
+
         if zhihou_span > 0:
             zhihou_span -= 1
 
-        a = []
-        for person in people:
-            if person[1] < (60*10)/4:
-                a.append([person[0], person[1]+1])
-        people = a
-        pss = []
-        for ps in people:
-            pss.append(ps[0])
-        if himawaria_instance.get_settings()["myname"] not in pss:
-            people.append([himawaria_instance.get_settings()["myname"], 0])
+        # 約10分経過した参加者を一覧から除外する。
+        people = [
+            [person[0], person[1] + 1]
+            for person in people
+            if person[1] < (60 * 10) / 4
+        ]
+
+        settings = himawaria_instance.get_settings()
+        myname = settings["myname"]
+        mynames = settings["mynames"]
+
+        usernames = [person[0] for person in people]
+
+        if myname not in usernames:
+            people.append([myname, 0])
+
+        # -------------------------------------------------
+        # 寡黙モード
+        # -------------------------------------------------
 
         if mode == 1:
-            if len(messages) != 0:
-                if himawaria_instance.get_current_voice() != None:
-                    if bool(re.search(himawaria_instance.get_settings()["mynames"], lastMessage[0])) or isinstance(channel, discord.channel.DMChannel):
-                        result = himawaria_instance.speak_freely(is_active_learning=is_active_learning)
-                        if result == None:
-                            pass
-                        else:
+            if messages:
+                if himawaria_instance.get_current_voice() is not None:
+                    if (
+                        (
+                            lastMessage is not None
+                            and re.search(
+                                mynames,
+                                lastMessage[0],
+                            )
+                        )
+                        or isinstance(channel, discord.DMChannel)
+                    ):
+                        result = himawaria_instance.speakFreely(
+                            is_active_learning=is_active_learning,
+                        )
+
+                        if result is not None:
                             await speak(result)
+
                     messages = []
-            if random.randint(0, 60*25) == 0 and himawaria_instance.get_current_voice() != None:
-                result = himawaria_instance.speak_freely(is_active_learning=is_active_learning)
-                if result == None:
-                    pass
-                else:
+
+            if (
+                random.randint(0, 60 * 25) == 0
+                and himawaria_instance.get_current_voice() is not None
+            ):
+                result = himawaria_instance.speakFreely(
+                    is_active_learning=is_active_learning,
+                )
+
+                if result is not None:
                     await speak(result)
-        elif mode == 2:
-            if len(messages) != 0:
-                pss = []
-                for ps in people:
-                    pss.append(ps[0])
-                aaa = ""
-                for person in pss:
-                    if person == himawaria_instance.get_settings()["myname"]:
-                        pass
-                    else:
-                        aaa = aaa + person + "|"
-                aaa = aaa[0:-1]
 
-                if len(people)-1 <= 0:
-                    denominator = 0
-                else:
-                    denominator = len(people)-1
-                if bool(re.search(himawaria_instance.get_settings()["mynames"], lastMessage[0])) or isinstance(channel, discord.channel.DMChannel) or ((not bool(re.search(aaa, lastMessage[0])) or aaa == "") and random.randint(0, denominator) == 0 and himawaria_instance.get_current_voice() != None):
-                    result = himawaria_instance.speak_freely(is_active_learning=is_active_learning)
-                    if result == None:
-                        pass
-                    else:
-                        await speak(result)
-                messages = []
-        elif mode == 3:
-            if len(messages) != 0:
-                pss = []
-                for ps in people:
-                    pss.append(ps[0])
-                aaa = ""
-                for person in pss:
-                    if person == himawaria_instance.get_settings()["myname"]:
-                        pass
-                    else:
-                        aaa = aaa + person + "|"
-                aaa = aaa[0:-1]
+        # -------------------------------------------------
+        # 通常モード・饒舌モード
+        # -------------------------------------------------
 
-                if len(people)-2 <= 0:
-                    denominator = 0
+        elif mode in (2, 3):
+            if messages and lastMessage is not None:
+                # 表示名中の記号を正規表現として解釈させない。
+                participant_pattern = "|".join(
+                    re.escape(person[0])
+                    for person in people
+                    if person[0] != myname
+                )
+
+                if mode == 2:
+                    denominator = max(0, len(people) - 1)
                 else:
-                    denominator = len(people)-2
-                if bool(re.search(himawaria_instance.get_settings()["mynames"], lastMessage[0])) or isinstance(channel, discord.channel.DMChannel) or ((not bool(re.search(aaa, lastMessage[0])) or aaa == "") and random.randint(0, denominator) == 0 and himawaria_instance.get_current_voice() != None):
-                    result = himawaria_instance.speak_freely(is_active_learning=is_active_learning)
-                    if result == None:
-                        pass
-                    else:
+                    denominator = max(0, len(people) - 2)
+
+                called = bool(
+                    re.search(mynames, lastMessage[0])
+                )
+
+                is_dm = isinstance(
+                    channel,
+                    discord.DMChannel,
+                )
+
+                mentions_participant = bool(
+                    participant_pattern
+                    and re.search(
+                        participant_pattern,
+                        lastMessage[0],
+                    )
+                )
+
+                if (
+                    called
+                    or is_dm
+                    or (
+                        not mentions_participant
+                        and random.randint(0, denominator) == 0
+                        and (
+                            himawaria_instance.get_current_voice()
+                            is not None
+                        )
+                    )
+                ):
+                    result = himawaria_instance.speakFreely(
+                        is_active_learning=is_active_learning,
+                    )
+
+                    if result is not None:
                         await speak(result)
+
                 messages = []
+
+        # -------------------------------------------------
+        # 沈黙検知
+        # -------------------------------------------------
+
         if dt_now - dt >= datetime.timedelta(seconds=20):
             if i > -2:
                 i -= 1
-            is_active_learning = True
-            if i <= -2:
-                is_active_learning = False
 
+            is_active_learning = i > -2
             dt = datetime.datetime.now()
-            himawaria_instance.receive("!command ignore", "!system", is_active_learning=False, reply=False)
-            pattern = re.compile(r"(0|3)0 : [0-9][0-9]$")
-            if bool(pattern.search(dt_now.strftime('%Y/%m/%d %H:%M:%S'))):
-                himawaria_instance.receive(dt_now.strftime('%Y/%m/%d %H:%M:%S'), "!systemClock", is_active_learning=is_active_learning)
+
+            himawaria_instance.receive(
+                "!command ignore",
+                "!system",
+                is_active_learning=is_active_learning,
+            )
+
+            pattern = re.compile(
+                r"(0|3)0 : [0-9][0-9]$"
+            )
+
+            if pattern.search(
+                dt_now.strftime("%Y/%m/%d %H:%M:%S")
+            ):
+                himawaria_instance.receive(
+                    dt_now.strftime("%Y/%m/%d %H:%M:%S"),
+                    "!systemClock",
+                    is_active_learning=is_active_learning,
+                )
+
             print("沈黙を検知")
-            if (mode == 2 and random.randint(0, 14) == 0) or (mode == 3 and random.randint(0, 11) == 0) or (mode == 1 and random.randint(0, 180) == 0):
-                result = himawaria_instance.speak_freely(is_active_learning=is_active_learning)
-                if result == None:
-                    pass
-                else:
+
+            if (
+                (mode == 2 and random.randint(0, 14) == 0)
+                or (mode == 3 and random.randint(0, 11) == 0)
+                or (mode == 1 and random.randint(0, 180) == 0)
+            ):
+                result = himawaria_instance.speakFreely(
+                    is_active_learning=is_active_learning,
+                )
+
+                if result is not None:
                     await speak(result)
 
-    except:
-        import traceback
-        traceback.print_exc()
+    except Exception:
+        logger.exception(
+            "Himawariaの定期処理中にエラーが発生しました。"
+        )
 
 
 # =========================================================
