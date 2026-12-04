@@ -862,47 +862,11 @@ async def cron():
             people.append([myname, 0])
 
         # -------------------------------------------------
-        # 寡黙モード
+        # 寡黙モード・通常モード・饒舌モード
+        # （会話への入り方はどれも同じ。違うのは沈黙時の動きだけ）
         # -------------------------------------------------
 
-        if mode == 1:
-            if messages:
-                if himawaria_instance.get_current_voice() is not None:
-                    if (
-                        (
-                            lastMessage is not None
-                            and re.search(
-                                mynames,
-                                lastMessage[0],
-                            )
-                        )
-                        or isinstance(channel, discord.DMChannel)
-                    ):
-                        result = himawaria_instance.speak_freely(
-                            is_active_learning=is_active_learning,
-                        )
-
-                        if result is not None:
-                            await speak(result)
-
-                    messages = []
-
-            if (
-                random.randint(0, 60 * 25) == 0
-                and himawaria_instance.get_current_voice() is not None
-            ):
-                result = himawaria_instance.speak_freely(
-                    is_active_learning=is_active_learning,
-                )
-
-                if result is not None:
-                    await speak(result)
-
-        # -------------------------------------------------
-        # 通常モード・饒舌モード
-        # -------------------------------------------------
-
-        elif mode in (2, 3):
+        if mode in (1, 2, 3):
             if messages and lastMessage is not None:
                 # 表示名中の記号を正規表現として解釈させない。
                 participant_pattern = "|".join(
@@ -911,7 +875,7 @@ async def cron():
                     if person[0] != myname
                 )
 
-                if mode == 2:
+                if mode in (1, 2):
                     denominator = max(0, len(people) - 1)
                 else:
                     denominator = max(0, len(people) - 2)
@@ -989,7 +953,6 @@ async def cron():
             if (
                 (mode == 2 and random.randint(0, 14) == 0)
                 or (mode == 3 and random.randint(0, 11) == 0)
-                or (mode == 1 and random.randint(0, 180) == 0)
             ):
                 result = himawaria_instance.speak_freely(
                     is_active_learning=is_active_learning,
