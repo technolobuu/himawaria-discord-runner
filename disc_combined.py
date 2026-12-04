@@ -13,8 +13,17 @@
 bot.py（しりとりbot）と Himawaria を、
 同じDiscordクライアントで動かす統合ランナー。
 
+元にしたのは最新の upstream disc.py
+（Himawaria("main") / next_speak() / learn_sentence() / speak_freely()
+ / direct_learning=True のAPI）です。
+
 使い方:
     ./venv/bin/python disc_combined.py
+
+    ※ upstream の disc.py は Himawaria("main") と相対パスを渡しますが、
+      この統合版では既存の記憶ディレクトリ Himawaria/mybot を絶対パスで
+      渡します（serviceから起動しても場所に左右されないようにするため）。
+      引数を付けたときだけ、BASE_DIR の下のサブディレクトリとして解釈します。
 
 前提ディレクトリ構成:
     /discord_bot/
@@ -22,18 +31,15 @@ bot.py（しりとりbot）と Himawaria を、
     ├── disc_combined.py
     ├── .env
     └── Himawaria/
-        ├── himawaria.py
-        └── mybot/
-            ├── settings.json
-            ├── chara_style.txt
-            └── memory.json
+        └── himawaria.py
 
 .env:
     DISCORD_TOKEN=DiscordのBotトークン
     SHIRITORI_CHANNEL_IDS=しりとりチャンネルID,しりとりチャンネルID
     HIMAWARIA_CHANNEL_ID=Himawaria専用チャンネルID
 
-Himawaria/mybot/settings.json の discToken は使用しません。
+Himawaria/mybot/settings.json の discToken は使用しません
+（トークンは bot.py と共通の .env の DISCORD_TOKEN を使います）。
 """
 
 import asyncio
@@ -141,10 +147,40 @@ except ValueError as error:
 
 
 # =========================================================
-# Himawaria の初期化
+# himawari_instance の初期化処理
 # =========================================================
 
-himawaria_instance = himawaria.Himawaria(MYBOT_DIR)
+# Himawariaの引数は「プロファイル名」ではなく記憶ディレクトリのパス。
+# upstream の "main" は相対パスなので、serviceから起動すると
+# カレントディレクトリ直下に空のフォルダが作られてしまい
+# settings.json が読めず KeyError: 'myname' になる。
+# そこで既存の mybot ディレクトリを絶対パスで渡す。
+if len(sys.argv) > 1 and sys.argv[1]:
+    himawaria_dir = os.path.join(BASE_DIR, sys.argv[1])
+else:
+    himawaria_dir = MYBOT_DIR
+
+himawaria_instance = himawaria.Himawaria(himawaria_dir)
+himawaria.setup_logging()
+
+# myname / mynames / defaultMode はこのファイルが直接参照する必須キー。
+settings_check = himawaria_instance.get_settings()
+missing_keys = [
+    key
+    for key in ("myname", "mynames", "defaultMode")
+    if key not in settings_check
+]
+
+if missing_keys:
+    raise RuntimeError(
+        "{} に設定が足りません: {}\n"
+        "settings.json に例えば次のキーを追加してください:\n"
+        '{{"myname": "ひまわり", "mynames": "ひまわり|ヒマワリ", '
+        '"defaultMode": 2}}'.format(
+            os.path.join(himawaria_dir, "settings.json"),
+            ", ".join(missing_keys),
+        )
+    )
 
 time.sleep(1)
 
@@ -154,29 +190,22 @@ client = shiritori.client
 
 
 # =========================================================
-# グローバル変数
+# グローバル変数の初期化（upstreamと同じ）
 # =========================================================
 
-people = [
-    [himawaria_instance.get_settings()["myname"], 0]
-]
-
+people = [[himawaria_instance.get_settings()["myname"], 0]]
 channel = None
 lastMessage = None
 lastUsername = "誰か"
 messages = []
-
 pin = False
 yukou = False
 ii = 0
 i = 0
 is_active_learning = True
 kaisu = 0
-
 dt = datetime.datetime.now()
 hold_message = [None, None]
-
-mode = himawaria_instance.get_settings()["defaultMode"]
 
 
 helpMessage = """==Himawaria ヘルプ==
@@ -192,12 +221,13 @@ helpMessage = """==Himawaria ヘルプ==
 「!bad」とメッセージを送ると、「このメッセージは悪い」と教えることができます。
 「!good」とメッセージを送ると、「このメッセージは良い」と教えることができます。
 
-=モード変更=
-botの名前と一緒に、以下のように話しかけてください。
-・通常モード
-・寡黙モード
-・沈黙モード
-・饒舌モード
+=配慮コマンドについて=
+botに「通常モード」というと「通常モード」になり、メッセージにbotの名前が含まれてなくても人数に応じて頻度を変えて返信します。また、沈黙が続いたときにメッセージを送信します。
+botに「寡黙モード」というと「寡黙モード」になり、沈黙が続いたときにメッセージを送信しなくなります。
+botに「沈黙モード」というと「沈黙モード」になり、呼ばれたときにしかメッセージを送信しなくなります。
+botに「ピン」というと、チャンネルを動かなくなります。
+botに「アンピン」というと、チャンネルを動けるようになります。
+これらのコマンドのタイミングも学習します。
 
 =保存=
 botの名前と一緒に「セーブして」と話しかけてください。
@@ -205,6 +235,8 @@ botの名前と一緒に「セーブして」と話しかけてください。
 ※この統合版ではチャンネル移動は無効です。
 """
 
+
+mode = himawaria_instance.get_settings()["defaultMode"]
 
 print("mode: {}".format(mode))
 print(
@@ -216,7 +248,6 @@ print(
 
 def setMode(x):
     global mode
-
     mode = x
     print("mode: {}".format(mode))
 
@@ -226,7 +257,8 @@ def setMode(x):
 # =========================================================
 
 async def speak(result):
-    global channel, pin, yukou, hold_message
+    global channel, people, mode, pin, lastMessage, messages
+    global kaisu, dt, is_active_learning, i, yukou, hold_message
 
     try:
         print(
@@ -249,8 +281,7 @@ async def speak(result):
             if is_active_learning:
                 himawaria_instance.record()
 
-            # 新しい改造元のメソッド名に対応。
-            himawaria_instance.nextSpeak()
+            himawaria_instance.next_speak()
 
             com = line.split()
 
@@ -337,7 +368,7 @@ async def speak(result):
         async with channel.typing():
             yukou = True
 
-            # mode=0 の場合でもゼロ除算しないようにする。
+            # mode=0（沈黙モード）の場合でもゼロ除算しないようにする。
             delay_mode = max(mode, 1)
             delay = max(
                 1,
@@ -365,7 +396,7 @@ async def speak(result):
             else:
                 hold_message = [output_message, "!"]
 
-            nxt = himawaria_instance.nextSpeak()
+            nxt = himawaria_instance.next_speak()
 
             if nxt:
                 print("続きを返信します")
@@ -400,7 +431,7 @@ async def speak(result):
 # =========================================================
 
 async def himawaria_on_ready():
-    global lastMessage, channel
+    global lastMessage, messages, channel
 
     print("ログインしました")
 
@@ -439,29 +470,30 @@ async def himawaria_on_ready():
     if not cron.is_running():
         cron.start()
 
-    wake_message = "通知: 貴方は目を覚ましました。"
-
     himawaria_instance.receive(
-        wake_message,
+        "通知: 貴方は目を覚ましました。",
         "!system",
         is_active_learning=is_active_learning,
         reply=True,
     )
 
-    lastMessage = [wake_message, "!system"]
-    messages.append([wake_message, "!system"])
+    lastMessage = ["通知: 貴方は目を覚ましました。", "!system"]
+    messages.append(["通知: 貴方は目を覚ましました。", "!system"])
 
-    clock_message = datetime.datetime.now().strftime(
-        "%Y / %m / %d %H : %M : %S"
-    )
+    dt_now = datetime.datetime.now()
 
     himawaria_instance.receive(
-        clock_message,
+        dt_now.strftime("%Y / %m / %d %H : %M : %S"),
         "!systemClock",
     )
 
-    lastMessage = [clock_message, "!systemClock"]
-    messages.append([clock_message, "!systemClock"])
+    lastMessage = [
+        dt_now.strftime("%Y / %m / %d %H : %M : %S"),
+        "!systemClock",
+    ]
+    messages.append(
+        [dt_now.strftime("%Y / %m / %d %H : %M : %S"), "!systemClock"]
+    )
 
 
 # =========================================================
@@ -469,8 +501,8 @@ async def himawaria_on_ready():
 # =========================================================
 
 async def himawaria_on_message(message):
-    global pin, channel, people, lastMessage
-    global lastUsername, i, is_active_learning
+    global pin, channel, people, lastMessage, messages
+    global lastUsername, ii, mode, i, is_active_learning
     global dt, yukou, hold_message
 
     # 指定チャンネル以外では反応・学習しない。
@@ -553,16 +585,16 @@ async def himawaria_on_message(message):
 
                     input_text = lastMessage[0]
 
-                himawaria_instance.learnSentence(
+                himawaria_instance.learn_sentence(
                     input_text,
                     "!input",
-                    directLearning=True,
+                    direct_learning=True,
                 )
 
-                himawaria_instance.learnSentence(
+                himawaria_instance.learn_sentence(
                     output_text,
                     "!output",
-                    directLearning=True,
+                    direct_learning=True,
                 )
 
             ff = True
@@ -571,25 +603,25 @@ async def himawaria_on_message(message):
         if taisho == "" or taisho in mynames:
             learning_parts = text.split("\n==>\n")
 
-            himawaria_instance.learnSentence(
+            himawaria_instance.learn_sentence(
                 learning_parts[0],
                 "!input",
-                directLearning=True,
+                direct_learning=True,
             )
 
-            himawaria_instance.learnSentence(
+            himawaria_instance.learn_sentence(
                 learning_parts[1],
                 "!output",
-                directLearning=True,
+                direct_learning=True,
             )
 
         ff = True
 
     if ff:
-        himawaria_instance.learnSentence(
+        himawaria_instance.learn_sentence(
             "!good",
             "!system",
-            directLearning=True,
+            direct_learning=True,
         )
         return
 
@@ -603,19 +635,19 @@ async def himawaria_on_message(message):
         if re.search(r"(.+):- (.+)", line):
             learning_parts = line.split(":- ")
 
-            himawaria_instance.learnSentence(
+            himawaria_instance.learn_sentence(
                 learning_parts[1],
                 learning_parts[0],
-                directLearning=True,
+                direct_learning=True,
             )
 
             ff = True
 
     if ff:
-        himawaria_instance.learnSentence(
+        himawaria_instance.learn_sentence(
             "!good",
             "!system",
-            directLearning=True,
+            direct_learning=True,
         )
         return
 
@@ -787,13 +819,13 @@ zhihou_span = 0
 
 @tasks.loop(seconds=4)
 async def cron():
-    global people, messages, i, is_active_learning, dt
-    global done_zhihou, zhihou_span
+    global people, lastMessage, messages, mode, channel
+    global i, is_active_learning, dt, done_zhihou, zhihou_span
 
     try:
         dt_now = datetime.datetime.now()
 
-        # 時刻通知の判定は、今回提示された改造元と同じ。
+        # 時刻通知の判定はupstreamと同じ。
         if not done_zhihou and zhihou_span <= 0:
             pattern = re.compile(
                 r"(0|3)0 : [0-9][0-9]$"
@@ -846,7 +878,7 @@ async def cron():
                         )
                         or isinstance(channel, discord.DMChannel)
                     ):
-                        result = himawaria_instance.speakFreely(
+                        result = himawaria_instance.speak_freely(
                             is_active_learning=is_active_learning,
                         )
 
@@ -859,7 +891,7 @@ async def cron():
                 random.randint(0, 60 * 25) == 0
                 and himawaria_instance.get_current_voice() is not None
             ):
-                result = himawaria_instance.speakFreely(
+                result = himawaria_instance.speak_freely(
                     is_active_learning=is_active_learning,
                 )
 
@@ -913,7 +945,7 @@ async def cron():
                         )
                     )
                 ):
-                    result = himawaria_instance.speakFreely(
+                    result = himawaria_instance.speak_freely(
                         is_active_learning=is_active_learning,
                     )
 
@@ -959,7 +991,7 @@ async def cron():
                 or (mode == 3 and random.randint(0, 11) == 0)
                 or (mode == 1 and random.randint(0, 180) == 0)
             ):
-                result = himawaria_instance.speakFreely(
+                result = himawaria_instance.speak_freely(
                     is_active_learning=is_active_learning,
                 )
 
